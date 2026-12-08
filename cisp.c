@@ -16,6 +16,7 @@
 #include <inttypes.h>
 #include <unistd.h>
 #define _printf_(a, b) __attribute__((format(printf, a, b)))
+#define NOINLINE __attribute__((noinline))
 #else
 #include <io.h>
 #include <proces.h>
@@ -25,6 +26,7 @@
 #define getpid() _getpid()
 #define snprintf(b, n, f, ...) _snprintf(b, n, f, __VA_ARGS__)
 #define _printf_(a, b)
+#define NOINLINE
 #endif
 
 #ifdef _WIN32
@@ -48,7 +50,6 @@ typedef struct _CONTINUATION {
 
 static NODE *do_progn(ENV *env, NODE *alist);
 static void func_cache_clear(void);
-static void init_shared_nodes(void);
 
 /* eval_node_dispatch returns &direct_tail for a tail call of an if branch
  * or a function body, with the form to evaluate next in direct_tail_next and
@@ -160,10 +161,94 @@ static NODE *all_nodes = NULL;
 static unsigned short func_epoch = 1;
 static int local_fn_envs; /* non-root environments with local functions */
 static ENV *all_envs = NULL;
+static ENV *env_freelist = NULL;
 
 static void gc_mark_node(NODE *node);
 static void gc_mark_env(ENV *env);
 static void gc_collect(ENV *root);
+static NOINLINE void free_node_zero(NODE *node);
+static NOINLINE void free_env_zero(ENV *env);
+
+/* Shared nodes for T, NIL and small integers. They are not on the GC lists
+ * (gc_live == 0) and their reference count is never mutated by ref_node /
+ * unref_node, so they are never recycled. Nothing modifies a node it did not
+ * create, so sharing them is safe. */
+#define SMALL_INT_MIN (-16)
+#define SMALL_INT_MAX 1024
+#define SHARED_REF (1 << 30)
+static NODE shared_nodes[2 + SMALL_INT_MAX - SMALL_INT_MIN + 1];
+
+/* Identifiers are interned (variable lookup relies on it too), so "&rest"
+ * is recognized by its pointer */
+static const char *rest_sym;
+
+static void init_shared_nodes(void) {
+  size_t i;
+  rest_sym = intern("&rest");
+  shared_nodes[0].t = NODE_NIL;
+  shared_nodes[1].t = NODE_T;
+  for (i = 2; i < sizeof(shared_nodes) / sizeof(shared_nodes[0]); i++) {
+    shared_nodes[i].t = NODE_INT;
+    shared_nodes[i].i = SMALL_INT_MIN + (long)(i - 2);
+  }
+  for (i = 0; i < sizeof(shared_nodes) / sizeof(shared_nodes[0]); i++)
+    shared_nodes[i].r = SHARED_REF;
+}
+
+static INLINE void ref_node(NODE *node) {
+  if (node->gc_live)
+    node->r++;
+}
+
+static INLINE void unref_node(NODE *node) {
+  if (node && node->gc_live && --node->r == 0)
+    free_node_zero(node);
+}
+
+static INLINE void unref_env(ENV *env) {
+  if (env && --env->r == 0) {
+    if (!env->nf && !env->nm) {
+      ENV *parent = env->p;
+      int i;
+      for (i = 0; i < env->nv; i++)
+        unref_node(env->lv[i].v);
+      env->nv = 0;
+      env->gc_live = 0;
+      env->p = env_freelist;
+      env_freelist = env;
+      if (parent && --parent->r == 0)
+        free_env_zero(parent);
+    } else {
+      free_env_zero(env);
+    }
+  }
+}
+
+static INLINE NODE *bool_node(int v) {
+  return &shared_nodes[v ? 1 : 0];
+}
+
+static INLINE NODE *int_node(long v) {
+  NODE *nn;
+  if (v >= SMALL_INT_MIN && v <= SMALL_INT_MAX)
+    return &shared_nodes[v - SMALL_INT_MIN + 2];
+  if (node_freelist) {
+    nn = node_freelist;
+    node_freelist = nn->cdr;
+    nn->mark = 0;
+    nn->epoch = 0;
+    nn->cdr = NULL;
+    nn->t = NODE_INT;
+    nn->r = 1;
+    nn->gc_live = 1;
+    nn->i = v;
+    return nn;
+  }
+  nn = new_node();
+  nn->t = NODE_INT;
+  nn->i = v;
+  return nn;
+}
 
 static void free_node_edges(NODE *node) {
   if (!node)
@@ -173,9 +258,9 @@ static void free_node_edges(NODE *node) {
   case NODE_QUOTE:
   case NODE_BQUOTE:
   case NODE_CELL:
-    if (node->cdr)
+    if (node->cdr && node->cdr->gc_live)
       node->cdr->r--;
-    if (node->car)
+    if (node->car && node->car->gc_live)
       node->car->r--;
     break;
   case NODE_STRING:
@@ -193,11 +278,11 @@ static void free_node_edges(NODE *node) {
     free(node->name);
     break;
   case NODE_AREF:
-    if (node->car)
+    if (node->car && node->car->gc_live)
       node->car->r--;
     break;
   case NODE_TAIL:
-    if (node->car)
+    if (node->car && node->car->gc_live)
       node->car->r--;
     if (node->cdr)
       ((ENV *)node->cdr)->r--;
@@ -207,7 +292,7 @@ static void free_node_edges(NODE *node) {
   }
 }
 
-static void recycle_node(NODE *node) {
+static INLINE void recycle_node(NODE *node) {
   node->gc_live = 0;
   node->cdr = node_freelist;
   node_freelist = node;
@@ -220,8 +305,7 @@ NODE *new_node() {
     node_freelist = node->cdr;
     /* clear everything but gc_next without calling memset */
     node->mark = 0;
-    node->op = 0;
-    node->simple = 0;
+    node->epoch = 0;
     node->car = NULL;
     node->cdr = NULL;
   } else {
@@ -264,26 +348,24 @@ static NODE *new_errorn(const char *msg, NODE *n) {
   return node;
 }
 
-static ENV *env_freelist = NULL;
-
 ENV *new_env(ENV *p) {
   ENV *env;
   if (env_freelist) {
-    ENV *gc_next = env_freelist->gc_next;
-    /* keep the variable slots allocated by the previous use */
+    /* keep the variable array allocated by the previous use */
     env = env_freelist;
     env_freelist = env->p;
-    /* free_env already cleared the tables; lv and cv are kept */
+    /* free_env_zero already cleared nv, nf, lf, nm, lm, mark */
     env->nv = 0;
     env->nf = 0;
     env->lf = NULL;
     env->nm = 0;
     env->lm = NULL;
     env->mark = 0;
-    env->gc_next = gc_next;
   } else {
     env = (ENV *)malloc(sizeof(ENV));
     memset(env, 0, sizeof(ENV));
+    env->lv = env->lv_inline;
+    env->cv = ENV_INLINE_VARS;
     env->gc_next = all_envs;
     all_envs = env;
   }
@@ -297,6 +379,21 @@ ENV *new_env(ENV *p) {
     init_shared_nodes();
   }
   return env;
+}
+
+static INLINE ENV *alloc_env(ENV *p) {
+  ENV *env;
+  if (env_freelist) {
+    env = env_freelist;
+    env_freelist = env->p;
+    env->p = p;
+    env->r = 1;
+    env->gc_live = 1;
+    if (p)
+      p->r++;
+    return env;
+  }
+  return new_env(p);
 }
 
 int node_narg(NODE *node) {
@@ -490,36 +587,31 @@ void print_node(BUFFER *buf, NODE *node, PRINT_MODE mode) {
   }
 }
 
-void free_node(NODE *node) {
-  if (!node)
-    return;
-  node->r--;
-  if (node->r > 0)
-    return;
+static NOINLINE void free_node_zero(NODE *node) {
   switch (node->t) {
   case NODE_LAMBDA:
   case NODE_QUOTE:
   case NODE_BQUOTE:
   case NODE_CELL:
     if (node->cdr)
-      free_node(node->cdr);
+      unref_node(node->cdr);
     if (node->car)
-      free_node(node->car);
+      unref_node(node->car);
     break;
   case NODE_ENV:
     if (node->p)
-      free_env(node->p);
+      unref_env(node->p);
     free(node->name);
     break;
   case NODE_AREF:
     if (node->car)
-      free_node(node->car);
+      unref_node(node->car);
     break;
   case NODE_TAIL:
     if (node->car)
-      free_node(node->car);
+      unref_node(node->car);
     if (node->cdr)
-      free_env((ENV *)node->cdr);
+      unref_env((ENV *)node->cdr);
     break;
   default:
     free_node_edges(node);
@@ -528,16 +620,13 @@ void free_node(NODE *node) {
   recycle_node(node);
 }
 
-void free_env(ENV *env) {
+void free_node(NODE *node) { unref_node(node); }
+
+static NOINLINE void free_env_zero(ENV *env) {
   int i;
   ENV *parent;
-  if (!env)
-    return;
-  env->r--;
-  if (env->r > 0)
-    return;
   for (i = 0; i < env->nv; i++) {
-    free_node(env->lv[i]->v);
+    unref_node(env->lv[i].v);
   }
   env->nv = 0;
   if (!env->nf && !env->nm) {
@@ -547,7 +636,7 @@ void free_env(ENV *env) {
     env->p = env_freelist;
     env_freelist = env;
     if (parent)
-      free_env(parent);
+      unref_env(parent);
     return;
   }
   if (env->nf) {
@@ -556,14 +645,14 @@ void free_env(ENV *env) {
       local_fn_envs--;
   }
   for (i = 0; i < env->nf; i++) {
-    free_node(env->lf[i]->v);
+    unref_node(env->lf[i]->v);
     free((void *)env->lf[i]);
   }
   for (i = 0; i < env->nm; i++) {
-    free_node(env->lm[i]->v);
+    unref_node(env->lm[i]->v);
     free((void *)env->lm[i]);
   }
-  /* lv and its slots are kept for reuse by new_env */
+  /* lv is kept for reuse by new_env/alloc_env */
   if (env->lf)
     free((void *)env->lf);
   if (env->lm)
@@ -578,9 +667,11 @@ void free_env(ENV *env) {
   env->p = env_freelist;
   env_freelist = env;
   if (parent) {
-    free_env(parent);
+    unref_env(parent);
   }
 }
+
+void free_env(ENV *env) { unref_env(env); }
 
 static void gc_mark_env(ENV *env) {
   int i;
@@ -589,7 +680,7 @@ static void gc_mark_env(ENV *env) {
     return;
   env->mark = 1;
   for (i = 0; i < env->nv; i++) {
-    gc_mark_node(env->lv[i]->v);
+    gc_mark_node(env->lv[i].v);
   }
   for (i = 0; i < env->nf; i++) {
     gc_mark_node(env->lf[i]->v);
@@ -647,15 +738,15 @@ static void gc_collect(ENV *root) {
     if (!env->gc_live || env->mark)
       continue;
     for (i = 0; i < env->nv; i++) {
-      if (env->lv[i]->v)
-        env->lv[i]->v->r--;
+      if (env->lv[i].v && env->lv[i].v->gc_live)
+        env->lv[i].v->r--;
     }
     for (i = 0; i < env->nf; i++) {
-      if (env->lf[i]->v)
+      if (env->lf[i]->v && env->lf[i]->v->gc_live)
         env->lf[i]->v->r--;
     }
     for (i = 0; i < env->nm; i++) {
-      if (env->lm[i]->v)
+      if (env->lm[i]->v && env->lm[i]->v->gc_live)
         env->lm[i]->v->r--;
     }
     if (env->p)
@@ -670,9 +761,6 @@ static void gc_collect(ENV *root) {
     int i;
     if (!env->gc_live || env->mark)
       continue;
-    for (i = 0; i < env->cv; i++) {
-      free((void *)env->lv[i]);
-    }
     if (env->nf) {
       func_cache_clear();
       if (env->p)
@@ -684,14 +772,15 @@ static void gc_collect(ENV *root) {
     for (i = 0; i < env->nm; i++) {
       free((void *)env->lm[i]);
     }
-    free((void *)env->lv);
+    if (env->lv && env->lv != env->lv_inline)
+      free((void *)env->lv);
     free((void *)env->lf);
     free((void *)env->lm);
     env->nv = 0;
-    env->cv = 0;
+    env->cv = ENV_INLINE_VARS;
     env->nf = 0;
     env->nm = 0;
-    env->lv = NULL;
+    env->lv = env->lv_inline;
     env->lf = NULL;
     env->lm = NULL;
     env->gc_live = 0;
@@ -722,11 +811,11 @@ static INLINE void add_item(ITEM ***ll, int *nl, const char *k, NODE *v,
     qsort(*ll, *nl, sizeof(ITEM *), compare_item);
 }
 
-static INLINE ITEM *find_item_linear(ITEM **ll, int nl, const char *k) {
+static INLINE ITEM *find_item_linear(ITEM *ll, int nl, const char *k) {
   int i;
   for (i = 0; i < nl; i++) {
-    if (ll[i]->k == k) {
-      return ll[i];
+    if (ll[i].k == k) {
+      return &ll[i];
     }
   }
   return NULL;
@@ -758,7 +847,7 @@ static NODE *look_ident(ENV *env, const char *k) {
 
   ni = find_item_linear(env->lv, env->nv, k);
   if (ni) {
-    ni->v->r++;
+    ref_node(ni->v);
     return ni->v;
   }
 
@@ -837,7 +926,7 @@ static NODE *look_func_ident(ENV *env, NODE *id) {
 static NODE *look_func(ENV *env, const char *k) {
   NODE *x = look_func_noref(env, k);
   if (x)
-    x->r++;
+    ref_node(x);
   return x;
 }
 
@@ -851,7 +940,7 @@ static NODE *look_macro(ENV *env, const char *k) {
   global = global_env(env);
   ni = find_item(global->lm, global->nm, k);
   if (ni) {
-    ni->v->r++;
+    ref_node(ni->v);
     return ni->v;
   }
 
@@ -860,21 +949,23 @@ static NODE *look_macro(ENV *env, const char *k) {
 
 void add_variable(ENV *env, const char *k, NODE *node) {
   ITEM *ni = find_item_linear(env->lv, env->nv, k);
-  int i;
   if (ni) {
-    free_node(ni->v);
+    unref_node(ni->v);
     ni->v = node;
     return;
   }
   if (env->nv >= env->cv) {
-    int newcv = env->cv ? env->cv * 2 : 4;
-    env->lv = (ITEM **)realloc(env->lv, sizeof(ITEM *) * newcv);
-    for (i = env->cv; i < newcv; i++) {
-      env->lv[i] = (ITEM *)malloc(sizeof(ITEM));
+    int newcv = env->cv ? env->cv * 2 : ENV_INLINE_VARS;
+    if (env->lv == env->lv_inline) {
+      ITEM *grown = (ITEM *)malloc(sizeof(ITEM) * newcv);
+      memcpy(grown, env->lv_inline, sizeof(ITEM) * env->nv);
+      env->lv = grown;
+    } else {
+      env->lv = (ITEM *)realloc(env->lv, sizeof(ITEM) * newcv);
     }
     env->cv = newcv;
   }
-  ni = env->lv[env->nv++];
+  ni = &env->lv[env->nv++];
   ni->k = k;
   ni->v = node;
 }
@@ -1157,22 +1248,15 @@ static NODE *do_plus1(ENV *env, NODE *alist) {
     return new_errorn("malformed 1+", alist);
 
   x = alist->car;
-
-  c = new_node();
-  c->t = x->t;
-  switch (c->t) {
-  case NODE_INT:
-    c->i = x->i + 1;
-    break;
-  case NODE_DOUBLE:
+  if (x->t == NODE_INT)
+    return int_node(x->i + 1);
+  if (x->t == NODE_DOUBLE) {
+    c = new_node();
+    c->t = NODE_DOUBLE;
     c->d = x->d + 1.0;
-    break;
-  default:
-    free_node(c);
-    c = new_error("malformed number");
-    break;
+    return c;
   }
-  return c;
+  return new_error("malformed number");
 }
 
 static NODE *do_minus1(ENV *env, NODE *alist) {
@@ -1183,22 +1267,15 @@ static NODE *do_minus1(ENV *env, NODE *alist) {
     return new_errorn("malformed 1-", alist);
 
   x = alist->car;
-
-  c = new_node();
-  c->t = x->t;
-  switch (c->t) {
-  case NODE_INT:
-    c->i = x->i - 1;
-    break;
-  case NODE_DOUBLE:
+  if (x->t == NODE_INT)
+    return int_node(x->i - 1);
+  if (x->t == NODE_DOUBLE) {
+    c = new_node();
+    c->t = NODE_DOUBLE;
     c->d = x->d - 1.0;
-    break;
-  default:
-    free_node(c);
-    c = new_error("malformed number");
-    break;
+    return c;
   }
-  return c;
+  return new_error("malformed number");
 }
 
 static NODE *do_and(ENV *env, NODE *alist) {
@@ -1238,31 +1315,21 @@ static NODE *do_or(ENV *env, NODE *alist) {
 }
 
 static NODE *do_not(ENV *env, NODE *alist) {
-  NODE *x, *c;
   UNUSED(env);
 
   if (!arg_count_eq(alist, 1))
     return new_errorn("malformed not", alist);
 
-  x = alist->car;
-  c = new_node();
-  if (node_isnull(x))
-    c->t = NODE_T;
-  return c;
+  return bool_node(node_isnull(alist->car));
 }
 
 static NODE *do_null(ENV *env, NODE *alist) {
-  NODE *x, *c;
   UNUSED(env);
 
   if (!arg_count_eq(alist, 1))
     return new_errorn("malformed null", alist);
 
-  x = alist->car;
-  c = new_node();
-  if (node_isnull(x))
-    c->t = NODE_T;
-  return c;
+  return bool_node(node_isnull(alist->car));
 }
 
 static NODE *do_atom(ENV *env, NODE *alist) {
@@ -1618,10 +1685,10 @@ static NODE *do_incf_decf(ENV *env, NODE *alist, int sign, const char *msg) {
     nn->t = NODE_INT;
     nn->i = ni->v->i + sign * c->i;
   }
-  free_node(c);
-  free_node(ni->v);
+  unref_node(c);
+  unref_node(ni->v);
   ni->v = nn;
-  nn->r++;
+  ref_node(nn);
   return nn;
 }
 
@@ -1988,7 +2055,7 @@ static NODE *do_subseq(ENV *env, NODE *alist) {
       nc->t = NODE_CELL;
       nc->car = x->car;
       if (nc->car)
-        nc->car->r++;
+        ref_node(nc->car);
       if (head == NULL)
         head = tail = nc;
       else {
@@ -2023,7 +2090,7 @@ static NODE *do_prin1(ENV *env, NODE *alist) {
   printf("%s", buf.ptr);
   buf_free(&buf);
 
-  c->r++;
+  ref_node(c);
   return c;
 }
 
@@ -2043,7 +2110,7 @@ static NODE *do_print(ENV *env, NODE *alist) {
   printf("%s ", buf.ptr);
   buf_free(&buf);
 
-  c->r++;
+  ref_node(c);
   return c;
 }
 
@@ -2062,7 +2129,7 @@ static NODE *do_println(ENV *env, NODE *alist) {
   puts(buf.ptr);
   buf_free(&buf);
 
-  c->r++;
+  ref_node(c);
   return c;
 }
 
@@ -2091,7 +2158,7 @@ static NODE *do_princ(ENV *env, NODE *alist) {
   printf("%s", buf.ptr);
   buf_free(&buf);
 
-  c->r++;
+  ref_node(c);
   return c;
 }
 
@@ -2102,7 +2169,7 @@ static NODE *do_quote(ENV *env, NODE *alist) {
     return new_errorn("malformed quote", alist);
 
   alist = alist->car;
-  alist->r++;
+  ref_node(alist);
   return alist;
 }
 
@@ -2127,7 +2194,7 @@ static NODE *do_function(ENV *env, NODE *alist) {
 
   if (x->t == NODE_LAMBDA || x->t == NODE_BUILTINFUNC || x->t == NODE_SPECIAL ||
       x->t == NODE_CONTINUATION) {
-    x->r++;
+    ref_node(x);
     return x;
   }
 
@@ -2192,7 +2259,7 @@ static NODE *do_list(ENV *env, NODE *alist) {
 
   if (!alist)
     return new_node();
-  alist->r++;
+  ref_node(alist);
   return alist;
 }
 
@@ -2250,7 +2317,7 @@ static NODE *do_bquote(ENV *env, NODE *alist) {
         nc->t = NODE_CELL;
         nc->car = x->car;
         if (nc->car)
-          nc->car->r++;
+          ref_node(nc->car);
         if (l == NULL)
           rr = l = nc;
         else {
@@ -2310,7 +2377,7 @@ static NODE *do_flet_labels(ENV *env, NODE *alist, int mode) {
     nn->t = NODE_LAMBDA;
     nn->car = e;
     nn->cdr = n->cdr;
-    nn->cdr->r++;
+    ref_node(nn->cdr);
 
     add_function(newenv, n->car->s, nn);
     x = x->cdr;
@@ -2408,7 +2475,7 @@ static NODE *do_setq(ENV *env, NODE *alist) {
   }
   if (!last)
     return new_node();
-  last->r++;
+  ref_node(last);
   return last;
 }
 
@@ -2485,7 +2552,7 @@ static NODE *do_setf(ENV *env, NODE *alist) {
     last = c;
     alist = alist->cdr->cdr;
   }
-  last->r++;
+  ref_node(last);
   if (last->t == NODE_LAMBDA) {
     x = new_node();
     x->t = NODE_QUOTE;
@@ -2501,7 +2568,7 @@ static INLINE NODE *do_ident(ENV *env, NODE *alist) {
   while (env) {
     ni = find_item_linear(env->lv, env->nv, alist->s);
     if (ni) {
-      ni->v->r++;
+      ref_node(ni->v);
       return ni->v;
     }
     env = env->p;
@@ -2559,19 +2626,243 @@ copy_node(ENV *env, NODE *lhs) {
 }
 #endif
 
-/* Identifiers are interned (variable lookup relies on it too), so "&rest"
- * is recognized by its pointer */
-static const char *rest_sym;
+enum {
+  BINOP_NONE = 0,
+  UNOP_PLUS1,
+  UNOP_MINUS1,
+  BINOP_PLUS,
+  BINOP_MINUS,
+  BINOP_MUL,
+  BINOP_LT,
+  BINOP_LE,
+  BINOP_GT,
+  BINOP_GE,
+  BINOP_EQ,
+};
+
+static char binop_of(f_do f) {
+  if (f == do_plus1)
+    return UNOP_PLUS1;
+  if (f == do_minus1)
+    return UNOP_MINUS1;
+  if (f == do_plus)
+    return BINOP_PLUS;
+  if (f == do_minus)
+    return BINOP_MINUS;
+  if (f == do_mul)
+    return BINOP_MUL;
+  if (f == do_lt)
+    return BINOP_LT;
+  if (f == do_le)
+    return BINOP_LE;
+  if (f == do_gt)
+    return BINOP_GT;
+  if (f == do_ge)
+    return BINOP_GE;
+  if (f == do_eq)
+    return BINOP_EQ;
+  return BINOP_NONE;
+}
+
+/* Whether alist has exactly one or two elements, without counting all of them */
+static INLINE int has_one_arg(NODE *alist) {
+  return !node_isnull(alist) && node_isnull(alist->cdr);
+}
+
+static INLINE int has_two_args(NODE *alist) {
+  return !node_isnull(alist) && !node_isnull(alist->cdr) &&
+         node_isnull(alist->cdr->cdr);
+}
+
+/* The value of a literal or a bound variable, without taking a reference.
+ * NULL when x needs a real evaluation. */
+static INLINE NODE *borrow_value(ENV *env, NODE *x) {
+  ITEM *ni;
+  if (x->t == NODE_INT)
+    return x;
+  if (x->t != NODE_IDENT)
+    return NULL;
+  for (; env; env = env->p) {
+    ni = find_item_linear(env->lv, env->nv, x->s);
+    if (ni)
+      return ni->v;
+  }
+  return NULL;
+}
+
+static NOINLINE NODE *eval_int_unop_slow(ENV *env, f_do f, char op,
+                                         NODE *args) {
+  NODE *arg, *nn, *x;
+  long res;
+
+  arg = eval_node(env, args->car);
+  if (arg->t == NODE_ERROR)
+    return arg;
+
+  if (arg->t != NODE_INT) {
+    x = new_node();
+    x->t = NODE_CELL;
+    x->car = arg;
+    nn = f(env, x);
+    unref_node(x);
+    return nn;
+  }
+
+  res = op == UNOP_PLUS1 ? arg->i + 1 : arg->i - 1;
+  if (res >= SMALL_INT_MIN && res <= SMALL_INT_MAX) {
+    unref_node(arg);
+    return &shared_nodes[res - SMALL_INT_MIN + 2];
+  }
+  if (arg->gc_live && arg->r == 1) {
+    arg->i = res;
+    return arg;
+  }
+  unref_node(arg);
+  return int_node(res);
+}
+
+/* Apply a one-argument integer builtin (1+, 1-) directly without building
+ * the argument list that the builtin takes. */
+static INLINE NODE *eval_int_unop(ENV *env, NODE *fn, NODE *args) {
+  NODE *arg = borrow_value(env, args->car);
+  char op = fn->op;
+  if (arg && arg->t == NODE_INT)
+    return int_node(op == UNOP_PLUS1 ? arg->i + 1 : arg->i - 1);
+  return eval_int_unop_slow(env, fn->f, op, args);
+}
+
+static NOINLINE NODE *eval_int_binop_slow(ENV *env, f_do f, char op,
+                                          NODE *args) {
+  NODE *lhs, *rhs, *nn, *x;
+  long a, b;
+
+  lhs = eval_node(env, args->car);
+  if (lhs->t == NODE_ERROR)
+    return lhs;
+  rhs = eval_node(env, args->cdr->car);
+  if (rhs->t == NODE_ERROR) {
+    unref_node(lhs);
+    return rhs;
+  }
+
+  if (lhs->t != NODE_INT || rhs->t != NODE_INT) {
+    x = new_node();
+    x->t = NODE_CELL;
+    x->car = lhs;
+    x->cdr = new_node();
+    x->cdr->t = NODE_CELL;
+    x->cdr->car = rhs;
+    nn = f(env, x);
+    unref_node(x);
+    return nn;
+  }
+
+  a = lhs->i;
+  b = rhs->i;
+  if (op <= BINOP_MUL) {
+    long res = op == BINOP_PLUS ? a + b : op == BINOP_MINUS ? a - b : a * b;
+    if (res >= SMALL_INT_MIN && res <= SMALL_INT_MAX) {
+      unref_node(lhs);
+      unref_node(rhs);
+      return &shared_nodes[res - SMALL_INT_MIN + 2];
+    }
+    if (lhs->gc_live && lhs->r == 1) {
+      unref_node(rhs);
+      lhs->i = res;
+      return lhs;
+    }
+    if (rhs->gc_live && rhs->r == 1) {
+      unref_node(lhs);
+      rhs->i = res;
+      return rhs;
+    }
+    unref_node(lhs);
+    unref_node(rhs);
+    return int_node(res);
+  }
+  unref_node(lhs);
+  unref_node(rhs);
+  switch (op) {
+  case BINOP_LT:
+    return bool_node(a < b);
+  case BINOP_LE:
+    return bool_node(a <= b);
+  case BINOP_GT:
+    return bool_node(a > b);
+  case BINOP_GE:
+    return bool_node(a >= b);
+  default:
+    return bool_node(a == b);
+  }
+}
+
+/* Apply a two-argument arithmetic or comparison builtin. When both arguments
+ * are integers the result is computed directly, without building the
+ * argument list that the builtin takes. */
+static INLINE NODE *eval_int_binop(ENV *env, NODE *fn, NODE *args) {
+  NODE *lhs, *rhs;
+  char op = fn->op;
+
+  /* integer literals and variables are read in place; looking them up has
+   * no side effects, so anything else falls back to evaluating both */
+  lhs = borrow_value(env, args->car);
+  rhs = lhs && lhs->t == NODE_INT ? borrow_value(env, args->cdr->car) : NULL;
+  if (rhs && rhs->t == NODE_INT) {
+    long a = lhs->i;
+    long b = rhs->i;
+    switch (op) {
+    case BINOP_PLUS:
+      return int_node(a + b);
+    case BINOP_MINUS:
+      return int_node(a - b);
+    case BINOP_MUL:
+      return int_node(a * b);
+    case BINOP_LT:
+      return bool_node(a < b);
+    case BINOP_LE:
+      return bool_node(a <= b);
+    case BINOP_GT:
+      return bool_node(a > b);
+    case BINOP_GE:
+      return bool_node(a >= b);
+    default:
+      return bool_node(a == b);
+    }
+  }
+  return eval_int_binop_slow(env, fn->f, op, args);
+}
+
+/* Evaluate a call argument, handling variables, literals and simple integer
+ * expressions inline without recursing through eval_node. */
+static INLINE NODE *eval_arg(ENV *env, NODE *arg) {
+  if (arg->t == NODE_IDENT)
+    return do_ident(env, arg);
+  if (arg->t == NODE_INT || arg->t == NODE_DOUBLE || arg->t == NODE_NIL ||
+      arg->t == NODE_T) {
+    ref_node(arg);
+    return arg;
+  }
+  if (arg->t == NODE_CELL && arg->car && arg->car->t == NODE_IDENT) {
+    NODE *fn = look_func_ident(env, arg->car);
+    if (fn && fn->op) {
+      if (fn->op >= BINOP_PLUS) {
+        if (has_two_args(arg->cdr))
+          return eval_int_binop(env, fn, arg->cdr);
+      } else if (has_one_arg(arg->cdr)) {
+        return eval_int_unop(env, fn, arg->cdr);
+      }
+    }
+  }
+  return eval_node(env, arg);
+}
 
 static INLINE int is_rest(const char *s) { return s == rest_sym; }
 
 /* Whether lambda x takes only distinct plain parameters, so a call can bind
  * them without the general checks. Computed once per lambda node. */
-static int lambda_params_simple(NODE *x) {
+static NOINLINE int classify_lambda_params(NODE *x) {
   NODE *c, *d;
 
-  if (x->simple)
-    return x->simple == 1;
   x->simple = 2;
   c = x->cdr->car;
   if (!node_isnull(c) && c->t != NODE_CELL)
@@ -2588,6 +2879,12 @@ static int lambda_params_simple(NODE *x) {
   return 1;
 }
 
+static INLINE int lambda_params_simple(NODE *x) {
+  if (x->simple)
+    return x->simple == 1;
+  return classify_lambda_params(x);
+}
+
 /* Bind k in env, which is known not to have it yet */
 static INLINE void append_variable(ENV *env, const char *k, NODE *node) {
   ITEM *ni;
@@ -2595,14 +2892,13 @@ static INLINE void append_variable(ENV *env, const char *k, NODE *node) {
     add_variable(env, k, node);
     return;
   }
-  ni = env->lv[env->nv++];
+  ni = &env->lv[env->nv++];
   ni->k = k;
   ni->v = node;
 }
 
-/* direct: the caller is eval_node_dispatch, which may return &direct_tail */
-static NODE *call_resolved_node(ENV *env, NODE *x, NODE *alist, int macro,
-                                int direct) {
+static NOINLINE NODE *call_lambda_general(ENV *env, NODE *x, NODE *alist,
+                                          int macro, int direct) {
   ENV *newenv = NULL;
   NODE *p = NULL, *c = NULL, *nn = NULL;
 
@@ -2625,33 +2921,31 @@ static NODE *call_resolved_node(ENV *env, NODE *x, NODE *alist, int macro,
   if (x->t != NODE_LAMBDA)
     return new_errorn("malformed arguments", x);
 
+  newenv = alloc_env(x->car->p);
+  c = x->cdr->car;
+  p = x->cdr->cdr;
+
   if (!macro && lambda_params_simple(x)) {
-    newenv = new_env(x->car->p);
-    for (c = x->cdr->car; !node_isnull(alist) && !node_isnull(c);
+    for (; !node_isnull(alist) && !node_isnull(c);
          alist = alist->cdr, c = c->cdr) {
-      nn = eval_node(env, alist->car);
+      nn = eval_arg(env, alist->car);
       if (nn->t == NODE_ERROR) {
-        free_env(newenv);
+        unref_env(newenv);
         return nn;
       }
       append_variable(newenv, c->car->s, nn);
     }
-    p = x->cdr->cdr;
     goto body;
   }
 
-  newenv = new_env(x->car->p);
-  c = x->cdr->car;
-  p = x->cdr->cdr;
-
   if (!node_isnull(c) && c->t != NODE_CELL && c->t != NODE_IDENT) {
-    free_env(newenv);
+    unref_env(newenv);
     return new_errorn("malformed arguments", x->cdr->car);
   }
 
   while (!node_isnull(alist) && !node_isnull(c)) {
     if (c->t != NODE_IDENT && (!c->car || c->car->t != NODE_IDENT)) {
-      free_env(newenv);
+      unref_env(newenv);
       return new_errorn("malformed arguments", x->cdr->car);
     }
     if (c->t == NODE_IDENT || is_rest(c->car->s)) {
@@ -2663,17 +2957,17 @@ static NODE *call_resolved_node(ENV *env, NODE *x, NODE *alist, int macro,
                c->cdr->car->t == NODE_IDENT)
         name = c->cdr->car->s;
       else {
-        free_env(newenv);
+        unref_env(newenv);
         return new_errorn("malformed arguments", x->cdr->car);
       }
       while (alist) {
         if (macro) {
           nn = alist->car;
-          nn->r++;
+          ref_node(nn);
         } else
           nn = eval_node(env, alist->car);
         if (nn->t == NODE_ERROR) {
-          free_env(newenv);
+          unref_env(newenv);
           return nn;
         }
 
@@ -2694,11 +2988,11 @@ static NODE *call_resolved_node(ENV *env, NODE *x, NODE *alist, int macro,
     }
     if (macro) {
       nn = alist->car;
-      nn->r++;
+      ref_node(nn);
     } else
       nn = eval_node(env, alist->car);
     if (nn->t == NODE_ERROR) {
-      free_env(newenv);
+      unref_env(newenv);
       return nn;
     }
     add_variable(newenv, c->car->s, nn);
@@ -2712,7 +3006,7 @@ static NODE *call_resolved_node(ENV *env, NODE *x, NODE *alist, int macro,
         c->cdr->car->t == NODE_IDENT)
       add_variable(newenv, c->cdr->car->s, new_node());
     else {
-      free_env(newenv);
+      unref_env(newenv);
       return new_errorn("malformed arguments", x->cdr->car);
     }
   }
@@ -2727,7 +3021,7 @@ body:
       tail->t = NODE_TAIL;
       tail->car = nn;
       tail->cdr = NULL;
-      free_env(newenv);
+      unref_env(newenv);
       return tail;
     }
   }
@@ -2744,10 +3038,167 @@ body:
     return c;
   }
 
-  free_env(newenv);
+  unref_env(newenv);
   if (c)
     return c;
   return new_node();
+}
+
+/* Fast path for calling a simple single-form lambda with tail-call env reuse.
+ * Kept separate from non-tail calls so the non-reuse path needs no temporary
+ * buffers and avoids stack-protector overhead on every call. */
+static NOINLINE NODE *call_lambda_reuse(ENV *env, NODE *x, NODE *alist,
+                                        ENV *reuse_env) {
+  NODE *p = x->cdr->cdr;
+  NODE *pa = alist, *pc = x->cdr->car;
+  const char *k0 = NULL, *k1 = NULL, *k2 = NULL, *k3 = NULL;
+  NODE *v0 = NULL, *v1 = NULL, *v2 = NULL, *v3 = NULL;
+  int argc = 0, i;
+
+  while (!node_isnull(pa) && !node_isnull(pc) && argc < ENV_INLINE_VARS) {
+    NODE *nn = eval_arg(env, pa->car);
+    if (nn->t == NODE_ERROR) {
+      if (argc >= 1)
+        unref_node(v0);
+      if (argc >= 2)
+        unref_node(v1);
+      if (argc >= 3)
+        unref_node(v2);
+      return nn;
+    }
+    switch (argc) {
+    case 0:
+      k0 = pc->car->s;
+      v0 = nn;
+      break;
+    case 1:
+      k1 = pc->car->s;
+      v1 = nn;
+      break;
+    case 2:
+      k2 = pc->car->s;
+      v2 = nn;
+      break;
+    default:
+      k3 = pc->car->s;
+      v3 = nn;
+      break;
+    }
+    argc++;
+    pa = pa->cdr;
+    pc = pc->cdr;
+  }
+
+  if (node_isnull(pa) || node_isnull(pc)) {
+    ENV *target_parent = x->car->p;
+    if (reuse_env->r == 1 && !reuse_env->nf && !reuse_env->nm) {
+      for (i = 0; i < reuse_env->nv; i++)
+        unref_node(reuse_env->lv[i].v);
+      if (reuse_env->p != target_parent) {
+        ENV *oldp = reuse_env->p;
+        reuse_env->p = target_parent;
+        if (target_parent)
+          target_parent->r++;
+        if (oldp)
+          unref_env(oldp);
+      }
+      if (argc >= 1) {
+        reuse_env->lv[0].k = k0;
+        reuse_env->lv[0].v = v0;
+      }
+      if (argc >= 2) {
+        reuse_env->lv[1].k = k1;
+        reuse_env->lv[1].v = v1;
+      }
+      if (argc >= 3) {
+        reuse_env->lv[2].k = k2;
+        reuse_env->lv[2].v = v2;
+      }
+      if (argc >= 4) {
+        reuse_env->lv[3].k = k3;
+        reuse_env->lv[3].v = v3;
+      }
+      reuse_env->nv = argc;
+      direct_tail_next = p->car;
+      direct_tail_env = NULL;
+      return &direct_tail;
+    }
+  }
+
+  {
+    ENV *newenv = alloc_env(x->car->p);
+    if (argc >= 1) {
+      newenv->lv[0].k = k0;
+      newenv->lv[0].v = v0;
+    }
+    if (argc >= 2) {
+      newenv->lv[1].k = k1;
+      newenv->lv[1].v = v1;
+    }
+    if (argc >= 3) {
+      newenv->lv[2].k = k2;
+      newenv->lv[2].v = v2;
+    }
+    if (argc >= 4) {
+      newenv->lv[3].k = k3;
+      newenv->lv[3].v = v3;
+    }
+    newenv->nv = argc;
+    for (; !node_isnull(pa) && !node_isnull(pc); pa = pa->cdr, pc = pc->cdr) {
+      NODE *nn = eval_arg(env, pa->car);
+      if (nn->t == NODE_ERROR) {
+        unref_env(newenv);
+        return nn;
+      }
+      append_variable(newenv, pc->car->s, nn);
+    }
+    direct_tail_next = p->car;
+    direct_tail_env = newenv;
+    return &direct_tail;
+  }
+}
+
+/* Fast path for calling a simple single-form lambda from eval_node.
+ * reuse_env: if non-NULL, an uncaptured tail-call environment owned by
+ * eval_node that may be overwritten in place after arguments are evaluated. */
+static NODE *call_simple_lambda(ENV *env, NODE *x, NODE *alist,
+                                ENV *reuse_env) {
+  if (x->t == NODE_LAMBDA && lambda_params_simple(x)) {
+    NODE *p = x->cdr->cdr;
+    if (!node_isnull(p) && node_isnull(p->cdr)) {
+      if (reuse_env)
+        return call_lambda_reuse(env, x, alist, reuse_env);
+      {
+        ENV *newenv = alloc_env(x->car->p);
+        NODE *pa = alist, *pc = x->cdr->car;
+        int nv = 0;
+        while (!node_isnull(pa) && !node_isnull(pc)) {
+          NODE *nn = eval_arg(env, pa->car);
+          if (nn->t == NODE_ERROR) {
+            newenv->nv = nv;
+            unref_env(newenv);
+            return nn;
+          }
+          if (nv < newenv->cv) {
+            newenv->lv[nv].k = pc->car->s;
+            newenv->lv[nv].v = nn;
+            nv++;
+          } else {
+            newenv->nv = nv;
+            add_variable(newenv, pc->car->s, nn);
+            nv = newenv->nv;
+          }
+          pa = pa->cdr;
+          pc = pc->cdr;
+        }
+        newenv->nv = nv;
+        direct_tail_next = p->car;
+        direct_tail_env = newenv;
+        return &direct_tail;
+      }
+    }
+  }
+  return call_lambda_general(env, x, alist, 0, 1);
 }
 
 static NODE *call_node(ENV *env, NODE *node, NODE *alist) {
@@ -2765,11 +3216,11 @@ static NODE *call_node(ENV *env, NODE *node, NODE *alist) {
     }
   } else {
     x = node;
-    x->r++;
+    ref_node(x);
   }
 
-  c = call_resolved_node(env, x, alist, macro, 0);
-  free_node(x);
+  c = call_lambda_general(env, x, alist, macro, 0);
+  unref_node(x);
   return c;
 }
 
@@ -2788,7 +3239,7 @@ static NODE *do_lambda(ENV *env, NODE *alist) {
   x->t = NODE_LAMBDA;
   x->car = e;
   x->cdr = alist;
-  alist->r++;
+  ref_node(alist);
   return x;
 }
 
@@ -3018,11 +3469,11 @@ static NODE *do_defun(ENV *env, NODE *alist) {
   n->t = NODE_LAMBDA;
   n->car = e;
   n->cdr = alist->cdr;
-  alist->cdr->r++;
+  ref_node(alist->cdr);
 
   global = global_env(env);
   add_function(global, x->s, n);
-  x->r++;
+  ref_node(x);
   return x;
 }
 
@@ -3051,11 +3502,11 @@ static NODE *do_defmacro(ENV *env, NODE *alist) {
   n->t = NODE_LAMBDA;
   n->car = e;
   n->cdr = alist->cdr;
-  alist->cdr->r++;
+  ref_node(alist->cdr);
 
   global = global_env(env);
   add_macro(global, x->s, n);
-  x->r++;
+  ref_node(x);
   return x;
 }
 
@@ -3108,32 +3559,28 @@ static NODE *do_dotimes(ENV *env, NODE *alist) {
   add_variable(newenv, x->car->s, NULL);
 
   for (i = 0; i < r; i++) {
-    nn = new_node();
-    nn->t = NODE_INT;
-    nn->i = i;
+    nn = int_node(i);
     add_variable(newenv, x->car->s, nn);
     NODE *result = do_progn(newenv, alist->cdr);
     if (result->t == NODE_TAIL) {
       result = eval_node(newenv, result);
     }
     if (result->t == NODE_ERROR) {
-      free_env(newenv);
+      unref_env(newenv);
       return result;
     }
-    free_node(result);
+    unref_node(result);
   }
 
   if (l == 3) {
-    nn = new_node();
-    nn->t = NODE_INT;
-    nn->i = r;
+    nn = int_node(r);
     add_variable(newenv, x->car->s, nn);
     c = eval_node(newenv, x->cdr->cdr->car);
     if (!c)
       c = new_node();
   } else
     c = new_node();
-  free_env(newenv);
+  unref_env(newenv);
   return c;
 }
 
@@ -3168,7 +3615,7 @@ static NODE *do_dolist(ENV *env, NODE *alist) {
   for (it = lst; !node_isnull(it) && it->t == NODE_CELL; it = it->cdr) {
     NODE *result, *val = it->car;
     if (val)
-      val->r++;
+      ref_node(val);
     else
       val = new_node();
     add_variable(newenv, x->car->s, val);
@@ -3357,7 +3804,7 @@ static NODE *do_car(ENV *env, NODE *alist) {
 
   c = x->car;
   if (c)
-    c->r++;
+    ref_node(c);
   else
     c = new_node();
   return c;
@@ -3375,7 +3822,7 @@ static NODE *do_cdr(ENV *env, NODE *alist) {
     c = new_node();
     c->t = NODE_CELL;
     c->car = x->car;
-    c->car->r++;
+    ref_node(c->car);
     return c;
   }
   if (x->t != NODE_CELL && x->t != NODE_NIL)
@@ -3383,7 +3830,7 @@ static NODE *do_cdr(ENV *env, NODE *alist) {
 
   c = x->cdr;
   if (c)
-    c->r++;
+    ref_node(c);
   else
     c = new_node();
   return c;
@@ -3421,10 +3868,10 @@ static NODE *do_rplaca(ENV *env, NODE *alist) {
   if (lhs->t != NODE_CELL)
     return new_errorn("malformed rplaca", alist);
   rhs = alist->cdr->car;
-  free_node(lhs->car);
+  unref_node(lhs->car);
   lhs->car = rhs;
-  rhs->r++;
-  lhs->r++;
+  ref_node(rhs);
+  ref_node(lhs);
   return lhs;
 }
 
@@ -3439,10 +3886,10 @@ static NODE *do_rplacd(ENV *env, NODE *alist) {
   if (lhs->t != NODE_CELL)
     return new_errorn("malformed rplacd", alist);
   rhs = alist->cdr->car;
-  free_node(lhs->cdr);
+  unref_node(lhs->cdr);
   lhs->cdr = rhs;
-  rhs->r++;
-  lhs->r++;
+  ref_node(rhs);
+  ref_node(lhs);
   return lhs;
 }
 
@@ -3454,9 +3901,9 @@ static NODE *do_cons(ENV *env, NODE *alist) {
     return new_errorn("malformed cons", alist);
 
   lhs = alist->car;
-  lhs->r++;
+  ref_node(lhs);
   rhs = alist->cdr->car;
-  rhs->r++;
+  ref_node(rhs);
   c = new_node();
   c->t = NODE_CELL;
   c->car = lhs;
@@ -3616,7 +4063,7 @@ static NODE *do_concatenate(ENV *env, NODE *alist) {
         new_cell->t = NODE_CELL;
         new_cell->car = nn->car;
         if (new_cell->car)
-          new_cell->car->r++;
+          ref_node(new_cell->car);
         new_cell->cdr = NULL;
         if (result_head == NULL) {
           result_head = new_cell;
@@ -3713,7 +4160,7 @@ static NODE *do_nconc(ENV *env, NODE *alist) {
       n->cdr = x;
     } else
       head = n = x;
-    x->r++;
+    ref_node(x);
   }
 
   return head;
@@ -3746,7 +4193,7 @@ static NODE *do_append(ENV *env, NODE *alist) {
       nc->t = NODE_CELL;
       nc->car = x->car;
       if (nc->car)
-        nc->car->r++;
+        ref_node(nc->car);
       if (head == NULL) {
         head = tail = nc;
       } else {
@@ -3758,11 +4205,11 @@ static NODE *do_append(ENV *env, NODE *alist) {
 
   x = c->car;
   if (!head) {
-    x->r++;
+    ref_node(x);
     return x;
   }
   tail->cdr = x;
-  x->r++;
+  ref_node(x);
   return head;
 }
 
@@ -3787,7 +4234,7 @@ static NODE *do_reverse(ENV *env, NODE *alist) {
     nc->t = NODE_CELL;
     nc->car = x->car;
     if (nc->car)
-      nc->car->r++;
+      ref_node(nc->car);
     if (head == NULL) {
       nc->cdr = new_node();
     } else {
@@ -3817,11 +4264,11 @@ static NODE *do_aref(ENV *env, NODE *alist) {
   if (x->t != NODE_CELL)
     return new_errorn("malformed aref", alist);
 
-  x->r++;
+  ref_node(x);
   c = new_node();
   c->t = NODE_AREF;
   c->car = alist;
-  alist->r++;
+  ref_node(alist);
   return c;
 }
 
@@ -3859,8 +4306,8 @@ NODE *load_lisp(ENV *env, const char *fname) {
   if (ret && ret->t == NODE_TAIL) {
     NODE *tail_car = ret->car;
     if (tail_car)
-      tail_car->r++;
-    free_node(ret);
+      ref_node(tail_car);
+    unref_node(ret);
     ret = eval_node(env, tail_car); // Evaluate the tail's content
   }
 
@@ -3895,7 +4342,7 @@ static NODE *do_apply(ENV *env, NODE *alist) {
     nn = new_node();
     nn->t = NODE_CELL;
     nn->car = c->car;
-    c->car->r++;
+    ref_node(c->car);
     if (head) {
       x->cdr = nn;
       x = nn;
@@ -3904,14 +4351,14 @@ static NODE *do_apply(ENV *env, NODE *alist) {
   }
 
   if (!node_isnull(c->car) && c->car->t != NODE_CELL) {
-    free_node(head);
+    unref_node(head);
     return new_errorn("last argument should be list", alist);
   }
   if (head)
     x->cdr = c->car;
   else
     head = c->car;
-  c->car->r++;
+  ref_node(c->car);
 
   nn = call_node(env, alist->car, head);
   free_node(head);
@@ -4078,170 +4525,9 @@ static void add_defaults(ENV *env) {
   load_libs(env);
 }
 
-/* Shared nodes for T, NIL and small integers. They are not on the GC lists
- * and their reference count starts high enough that it never drops to zero,
- * so they are never recycled. Nothing modifies a node it did not create, so
- * sharing them is safe. */
-#define SMALL_INT_MIN (-16)
-#define SMALL_INT_MAX 1024
-#define SHARED_REF (1 << 30)
-static NODE shared_nodes[2 + SMALL_INT_MAX - SMALL_INT_MIN + 1];
-
-static void init_shared_nodes(void) {
-  size_t i;
-  rest_sym = intern("&rest");
-  shared_nodes[0].t = NODE_NIL;
-  shared_nodes[1].t = NODE_T;
-  for (i = 2; i < sizeof(shared_nodes) / sizeof(shared_nodes[0]); i++) {
-    shared_nodes[i].t = NODE_INT;
-    shared_nodes[i].i = SMALL_INT_MIN + (long)(i - 2);
-  }
-  for (i = 0; i < sizeof(shared_nodes) / sizeof(shared_nodes[0]); i++)
-    shared_nodes[i].r = SHARED_REF;
-}
-
-static NODE *bool_node(int v) {
-  NODE *nn = &shared_nodes[v ? 1 : 0];
-  nn->r++;
-  return nn;
-}
-
-static NODE *int_node(long v) {
-  NODE *nn;
-  if (v >= SMALL_INT_MIN && v <= SMALL_INT_MAX) {
-    nn = &shared_nodes[v - SMALL_INT_MIN + 2];
-    nn->r++;
-    return nn;
-  }
-  nn = new_node();
-  nn->t = NODE_INT;
-  nn->i = v;
-  return nn;
-}
-
-enum {
-  BINOP_NONE,
-  BINOP_PLUS,
-  BINOP_MINUS,
-  BINOP_MUL,
-  BINOP_LT,
-  BINOP_LE,
-  BINOP_GT,
-  BINOP_GE,
-  BINOP_EQ,
-};
-
-static char binop_of(f_do f) {
-  if (f == do_plus)
-    return BINOP_PLUS;
-  if (f == do_minus)
-    return BINOP_MINUS;
-  if (f == do_mul)
-    return BINOP_MUL;
-  if (f == do_lt)
-    return BINOP_LT;
-  if (f == do_le)
-    return BINOP_LE;
-  if (f == do_gt)
-    return BINOP_GT;
-  if (f == do_ge)
-    return BINOP_GE;
-  if (f == do_eq)
-    return BINOP_EQ;
-  return BINOP_NONE;
-}
-
-/* Apply a two-argument arithmetic or comparison builtin. When both arguments
- * are integers the result is computed directly, without building the
- * argument list that the builtin takes. */
-/* The value of a literal or a bound variable, without taking a reference.
- * NULL when x needs a real evaluation. */
-static INLINE NODE *borrow_value(ENV *env, NODE *x) {
-  ITEM *ni;
-  if (x->t == NODE_INT)
-    return x;
-  if (x->t != NODE_IDENT)
-    return NULL;
-  for (; env; env = env->p) {
-    ni = find_item_linear(env->lv, env->nv, x->s);
-    if (ni)
-      return ni->v;
-  }
-  return NULL;
-}
-
-static NODE *eval_int_binop(ENV *env, NODE *fn, NODE *args) {
-  NODE *lhs, *rhs, *nn, *x;
-  /* fn may be redefined while the arguments are evaluated */
-  f_do f = fn->f;
-  char op = fn->op;
-  long a, b;
-
-  /* integer literals and variables are read in place; looking them up has
-   * no side effects, so anything else falls back to evaluating both */
-  lhs = borrow_value(env, args->car);
-  rhs = lhs && lhs->t == NODE_INT ? borrow_value(env, args->cdr->car) : NULL;
-  if (rhs && rhs->t == NODE_INT) {
-    a = lhs->i;
-    b = rhs->i;
-    goto compute;
-  }
-
-  lhs = eval_node(env, args->car);
-  if (lhs->t == NODE_ERROR)
-    return lhs;
-  rhs = eval_node(env, args->cdr->car);
-  if (rhs->t == NODE_ERROR) {
-    free_node(lhs);
-    return rhs;
-  }
-
-  if (lhs->t != NODE_INT || rhs->t != NODE_INT) {
-    x = new_node();
-    x->t = NODE_CELL;
-    x->car = lhs;
-    x->cdr = new_node();
-    x->cdr->t = NODE_CELL;
-    x->cdr->car = rhs;
-    nn = f(env, x);
-    free_node(x);
-    return nn;
-  }
-
-  a = lhs->i;
-  b = rhs->i;
-  free_node(lhs);
-  free_node(rhs);
-compute:
-  switch (op) {
-  case BINOP_PLUS:
-    return int_node(a + b);
-  case BINOP_MINUS:
-    return int_node(a - b);
-  case BINOP_MUL:
-    return int_node(a * b);
-  case BINOP_LT:
-    return bool_node(a < b);
-  case BINOP_LE:
-    return bool_node(a <= b);
-  case BINOP_GT:
-    return bool_node(a > b);
-  case BINOP_GE:
-    return bool_node(a >= b);
-  default:
-    return bool_node(a == b);
-  }
-}
-
-/* Whether alist has exactly two elements, without counting all of them */
-static INLINE int has_two_args(NODE *alist) {
-  return !node_isnull(alist) && !node_isnull(alist->cdr) &&
-         node_isnull(alist->cdr->cdr);
-}
-
 /* If x is an integer comparison whose operands are integer literals or
  * variables, store its truth in *r and return 1 */
-static int int_compare_in_place(ENV *env, NODE *x, int *r) {
+static INLINE int int_compare_in_place(ENV *env, NODE *x, int *r) {
   NODE *fn, *lhs, *rhs;
   long a, b;
 
@@ -4279,42 +4565,60 @@ static int int_compare_in_place(ENV *env, NODE *x, int *r) {
 }
 
 static NODE *eval_if(ENV *env, NODE *alist) {
-  NODE *c;
+  NODE *c, *else_cell, *branch;
   int r;
 
-  if (!arg_count_between(alist, 2, 3))
+  if (node_isnull(alist) || node_isnull(alist->cdr))
     return new_errorn("malformed if", alist);
+  else_cell = alist->cdr->cdr;
+  if (!node_isnull(else_cell) && !node_isnull(else_cell->cdr))
+    return new_errorn("malformed if", alist);
+
   /* a plain integer comparison needs no T/NIL node */
   if (!int_compare_in_place(env, alist->car, &r)) {
     c = eval_node(env, alist->car);
     if (c->t == NODE_ERROR)
       return c;
     r = !node_isnull(c);
-    free_node(c);
+    unref_node(c);
   }
   if (r) {
-    direct_tail_next = alist->cdr->car;
+    branch = alist->cdr->car;
   } else {
-    if (node_isnull(alist->cdr->cdr))
-      return new_node();
-    direct_tail_next = alist->cdr->cdr->car;
+    if (node_isnull(else_cell))
+      return bool_node(0);
+    branch = else_cell->car;
   }
+  /* evaluate simple non-tail branches directly to skip an extra loop turn */
+  if (branch) {
+    if (branch->t == NODE_IDENT)
+      return do_ident(env, branch);
+    if (branch->t == NODE_INT || branch->t == NODE_DOUBLE ||
+        branch->t == NODE_NIL || branch->t == NODE_T) {
+      ref_node(branch);
+      return branch;
+    }
+    if (branch->t == NODE_CELL && branch->car && branch->car->t == NODE_IDENT) {
+      NODE *fn = look_func_ident(env, branch->car);
+      if (fn && fn->op) {
+        if (fn->op >= BINOP_PLUS) {
+          if (has_two_args(branch->cdr))
+            return eval_int_binop(env, fn, branch->cdr);
+        } else if (has_one_arg(branch->cdr)) {
+          return eval_int_unop(env, fn, branch->cdr);
+        }
+      }
+    }
+  }
+  direct_tail_next = branch;
   direct_tail_env = NULL;
   return &direct_tail;
 }
 
-/* fn: the function named by the head of node if the caller already looked
- * it up, NULL otherwise */
-static NODE *eval_node_dispatch(ENV *env, NODE *node, NODE *fn) {
-  NODE *c = NULL;
-  /* almost everything that gets here is a call; test for it before the
-   * jump table */
-  if (node->t == NODE_CELL)
-    goto cell;
+static NOINLINE NODE *eval_node_slow(ENV *env, NODE *node) {
+  NODE *c;
   switch (node->t) {
   case NODE_TAIL:
-    node->r++;
-    return node;
   case NODE_LAMBDA:
   case NODE_BUILTINFUNC:
   case NODE_SPECIAL:
@@ -4327,80 +4631,32 @@ static NODE *eval_node_dispatch(ENV *env, NODE *node, NODE *fn) {
   case NODE_ENV:
   case NODE_ERROR:
   case NODE_CONTINUATION:
-    node->r++;
+    ref_node(node);
     return node;
   case NODE_QUOTE:
     c = node->car;
-    c->r++;
+    ref_node(c);
     return c;
   case NODE_BQUOTE:
     return do_bquote(env, node);
   case NODE_IDENT:
     return do_ident(env, node);
   case NODE_CELL:
-  cell:
     c = node->car;
-    if (!c) {
+    if (!c)
       return new_errorn(ILLEGAL_FUNCTION_CALL, node);
-    }
     if (c->t == NODE_CELL && c->car && c->car->t == NODE_IDENT &&
         !strcmp(c->car->s, "lambda")) {
       NODE *r = do_lambda(env, c->cdr);
       if (r->t != NODE_LAMBDA) {
-        free_node(r);
+        unref_node(r);
         return new_errorn(ILLEGAL_FUNCTION_CALL, node);
       }
       c = call_node(env, r, node->cdr);
-      free_node(r);
-    } else if (c->t == NODE_IDENT) {
-      NODE *r = fn ? fn : look_func_ident(env, c);
-      if (r && r->op && has_two_args(node->cdr)) {
-        /* no reference needed: eval_int_binop reads what it needs from r
-         * before evaluating the arguments */
-        return eval_int_binop(env, r, node->cdr);
-      }
-      /* builtins and special forms need no reference either: their
-       * function pointer is read before anything else is evaluated */
-      if (r && r->t == NODE_SPECIAL) {
-        if (r->f == do_if)
-          return eval_if(env, node->cdr);
-        c = r->f(env, node->cdr);
-        return c ? c : new_node();
-      }
-      if (r && r->t == NODE_BUILTINFUNC) {
-        f_do f = r->f;
-        NODE *x = eval_list(env, node->cdr);
-        if (x->t == NODE_ERROR)
-          return x;
-        c = f(env, x);
-        free_node(x);
-        return c ? c : new_node();
-      }
-      if (r)
-        r->r++;
-      if (r && r->t == NODE_BUILTINFUNC) {
-        NODE *x = eval_list(env, node->cdr);
-        if (x->t == NODE_ERROR) {
-          free_node(r);
-          return x;
-        }
-        c = call_resolved_node(env, r, x, 0, 0);
-        free_node(x);
-      } else if (r) {
-        c = call_resolved_node(env, r, node->cdr, 0, 1);
-      } else {
-        r = look_macro(env, c->s);
-        if (!r)
-          return new_errorn(ILLEGAL_FUNCTION_CALL, node);
-        c = call_resolved_node(env, r, node->cdr, 1, 0);
-      }
-      free_node(r);
-    } else {
-      return new_errorn(ILLEGAL_FUNCTION_CALL, node);
+      unref_node(r);
+      return c ? c : new_node();
     }
-    if (c)
-      return c;
-    return new_node();
+    return new_errorn(ILLEGAL_FUNCTION_CALL, node);
   case NODE_AREF: {
     NODE *x = node->car ? node->car->car : NULL;
     NODE *ix = node->car && node->car->cdr ? node->car->cdr->car : NULL;
@@ -4416,46 +4672,88 @@ static NODE *eval_node_dispatch(ENV *env, NODE *node, NODE *fn) {
     if (node_isnull(x) || x->t != NODE_CELL || !x->car)
       return new_node();
     x = x->car;
-    x->r++;
+    ref_node(x);
     return x;
-  } break;
   }
-
+  }
   return new_error("unknown node");
 }
 
-NODE *eval_node(ENV *env, NODE *node) {
-  NODE *ret = NULL, *fn = NULL;
-  ENV *curr_env = env;
-  NODE *curr_node = node;
-  ENV *env_stack_local[8];
-  ENV **env_stack = env_stack_local;
-  int env_stack_size = 0;
-  int env_stack_capacity = 8;
+static NOINLINE NODE *eval_builtin_call(ENV *env, f_do f, NODE *args) {
+  NODE *x = eval_list(env, args);
+  NODE *c;
+  if (x->t == NODE_ERROR)
+    return x;
+  c = f(env, x);
+  unref_node(x);
+  return c ? c : new_node();
+}
 
-  /* literals, variables and integer arithmetic never produce a tail call,
-   * so they skip the tail-call loop */
-  switch (node->t) {
-  case NODE_INT:
-  case NODE_DOUBLE:
-    node->r++;
-    return node;
-  case NODE_IDENT:
-    return do_ident(env, node);
-  case NODE_CELL:
-    if (node->car && node->car->t == NODE_IDENT) {
-      fn = look_func_ident(env, node->car);
-      if (fn && fn->op && has_two_args(node->cdr))
-        return eval_int_binop(env, fn, node->cdr);
+static NOINLINE NODE *eval_macro_call(ENV *env, NODE *node, const char *name) {
+  NODE *r = look_macro(env, name);
+  NODE *c;
+  if (!r)
+    return new_errorn(ILLEGAL_FUNCTION_CALL, node);
+  c = call_lambda_general(env, r, node->cdr, 1, 0);
+  unref_node(r);
+  return c ? c : new_node();
+}
+
+static INLINE NODE *eval_node_dispatch(ENV *env, NODE *node, ENV *owned_env) {
+  NODE *c;
+  if (node->t == NODE_CELL && node->car && node->car->t == NODE_IDENT) {
+    NODE *r = look_func_ident(env, node->car);
+    if (r) {
+      if (r->op) {
+        if (r->op >= BINOP_PLUS) {
+          if (has_two_args(node->cdr))
+            return eval_int_binop(env, r, node->cdr);
+        } else if (has_one_arg(node->cdr)) {
+          return eval_int_unop(env, r, node->cdr);
+        }
+      }
+      if (r->t == NODE_SPECIAL) {
+        if (r->f == do_if)
+          return eval_if(env, node->cdr);
+        c = r->f(env, node->cdr);
+        return c ? c : new_node();
+      }
+      if (r->t == NODE_BUILTINFUNC)
+        return eval_builtin_call(env, r->f, node->cdr);
+      {
+        ENV *reuse_env =
+            (owned_env && owned_env == env && owned_env->r == 1 &&
+             !owned_env->nf && !owned_env->nm)
+                ? owned_env
+                : NULL;
+        ref_node(r);
+        c = call_simple_lambda(env, r, node->cdr, reuse_env);
+        unref_node(r);
+        return c ? c : new_node();
+      }
     }
-    break;
-  default:
-    break;
+    return eval_macro_call(env, node, node->car->s);
+  }
+  return eval_node_slow(env, node);
+}
+
+NODE *eval_node(ENV *env, NODE *node) {
+  NODE *ret = NULL;
+  ENV *curr_env = env;
+  ENV *owned_env = NULL;
+  NODE *curr_node = node;
+
+  /* literals and variables never produce a tail call */
+  if (node->t == NODE_IDENT)
+    return do_ident(env, node);
+  if (node->t == NODE_INT || node->t == NODE_DOUBLE || node->t == NODE_NIL ||
+      node->t == NODE_T) {
+    ref_node(node);
+    return node;
   }
 
   while (1) {
-    ret = eval_node_dispatch(curr_env, curr_node, fn);
-    fn = NULL;
+    ret = eval_node_dispatch(curr_env, curr_node, owned_env);
     if (ret == &direct_tail || (ret && ret->t == NODE_TAIL)) {
       NODE *next_node;
       ENV *next_env;
@@ -4469,48 +4767,48 @@ NODE *eval_node(ENV *env, NODE *node) {
       }
 
       if (next_node)
-        next_node->r++;
+        ref_node(next_node);
 
       if (ret != &direct_tail) {
         ret->car = NULL;
         ret->cdr = NULL;
-        free_node(ret);
+        unref_node(ret);
       }
 
       if (curr_node != node) {
-        free_node(curr_node);
+        unref_node(curr_node);
       }
       curr_node = next_node;
 
       if (next_env) {
-        if (env_stack_size >= env_stack_capacity) {
-          ENV **grown;
-          env_stack_capacity *= 2;
-          if (env_stack == env_stack_local) {
-            grown = (ENV **)malloc(sizeof(ENV *) * env_stack_capacity);
-            memcpy(grown, env_stack_local, sizeof(ENV *) * env_stack_size);
-          } else {
-            grown =
-                (ENV **)realloc(env_stack, sizeof(ENV *) * env_stack_capacity);
-          }
-          env_stack = grown;
-        }
-        env_stack[env_stack_size++] = next_env;
+        if (owned_env)
+          unref_env(owned_env);
+        owned_env = next_env;
         curr_env = next_env;
+      }
+
+      if (curr_node) {
+        if (curr_node->t == NODE_IDENT) {
+          ret = do_ident(curr_env, curr_node);
+          break;
+        }
+        if (curr_node->t == NODE_INT || curr_node->t == NODE_DOUBLE ||
+            curr_node->t == NODE_NIL || curr_node->t == NODE_T) {
+          ref_node(curr_node);
+          ret = curr_node;
+          break;
+        }
       }
       continue;
     }
-
-    for (int i = 0; i < env_stack_size; i++) {
-      free_env(env_stack[i]);
-    }
-    if (env_stack != env_stack_local)
-      free(env_stack);
-
-    if (curr_node != node)
-      free_node(curr_node);
-    return ret;
+    break;
   }
+
+  if (owned_env)
+    unref_env(owned_env);
+  if (curr_node != node)
+    unref_node(curr_node);
+  return ret;
 }
 
 int main(int argc, char *argv[]) {

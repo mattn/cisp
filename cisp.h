@@ -59,7 +59,7 @@ struct _NODE {
   char gc_live;
   union {
     struct {
-      char op;     /* BINOP_* for builtins evaluated by eval_int_binop */
+      char op;     /* UNOP_* / BINOP_* for builtins on the int fast path */
       char simple; /* lambdas: 1 if the parameters are distinct plain
                       names, 2 if not, 0 if not checked yet */
     };
@@ -94,18 +94,21 @@ typedef struct {
   NODE *v;
 } ITEM;
 
+#define ENV_INLINE_VARS 4
+
 struct _ENV {
   int nv, cv;
-  ITEM **lv;
-  int nf;
-  ITEM **lf;
-  int nm;
-  ITEM **lm;
+  ITEM *lv;
   ENV *p;
   int r;
+  int nf;
+  int nm;
+  ITEM **lf;
+  ITEM **lm;
   int mark;
   int gc_live;
   ENV *gc_next;
+  ITEM lv_inline[ENV_INLINE_VARS];
 };
 
 typedef struct _SCANNER SCANNER;
